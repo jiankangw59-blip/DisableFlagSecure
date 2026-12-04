@@ -529,6 +529,12 @@ public class DisableFlagSecure extends XposedModule {
             getPackagesForAppIdMethod = pmInternalClazz.getMethod("getPackagesForAppId", int.class);
         } catch (NoSuchMethodException ignored) {
         }
+        Method getAndroidPkgNameMethod = null;
+        try {
+            var androidPkgClazz = classLoader.loadClass("com.android.server.pm.pkg.AndroidPackage");
+            getAndroidPkgNameMethod = androidPkgClazz.getMethod("getPackageName");
+        } catch (Throwable ignored) {
+        }
         Method getNameForUidMethod = null;
         try {
             getNameForUidMethod = pmInternalClazz.getMethod("getNameForUid", int.class);
@@ -537,6 +543,7 @@ public class DisableFlagSecure extends XposedModule {
         final var finalGetAppInfoLong = getApplicationInfoLongMethod;
         final var finalGetAppInfoInt = getApplicationInfoIntMethod;
         final var finalGetPackagesForAppId = getPackagesForAppIdMethod;
+        final var finalGetAndroidPkgName = getAndroidPkgNameMethod;
         final var finalGetNameForUid = getNameForUidMethod;
 
         hookE(collectMethod).intercept(chain -> {
@@ -550,6 +557,7 @@ public class DisableFlagSecure extends XposedModule {
                         finalGetAppInfoLong,
                         finalGetAppInfoInt,
                         finalGetPackagesForAppId,
+                        finalGetAndroidPkgName,
                         finalGetNameForUid)) {
                     log(Log.INFO, TAG, "Blocked screenshot MediaStore notify for uid=" + observerUid + " uri=" + chain.getArg(3));
                     return null;
@@ -580,6 +588,7 @@ public class DisableFlagSecure extends XposedModule {
             Method getAppInfoLongMethod,
             Method getAppInfoIntMethod,
             Method getPackagesForAppIdMethod,
+            Method getAndroidPkgNameMethod,
             Method getNameForUidMethod) {
         if (uid < 0) return true;
         int userId = uid / PER_USER_RANGE;
@@ -599,11 +608,22 @@ public class DisableFlagSecure extends XposedModule {
             if (getPackagesForAppIdMethod != null) {
                 var pkgsObj = getPackagesForAppIdMethod.invoke(pmInternal, appId);
                 if (pkgsObj instanceof List<?> pkgs && !pkgs.isEmpty()) {
-                    foundAnyPackage = true;
                     for (var pkgObj : pkgs) {
-                        if (pkgObj instanceof String pkg && isSystemAppPackage(pmInternal, pkg, userId, getAppInfoLongMethod, getAppInfoIntMethod)) {
-                            isSystem = true;
-                            break;
+                        String pkg = null;
+                        if (pkgObj instanceof String s) {
+                            pkg = s;
+                        } else if (pkgObj != null && getAndroidPkgNameMethod != null) {
+                            var nameObj = getAndroidPkgNameMethod.invoke(pkgObj);
+                            if (nameObj instanceof String s) {
+                                pkg = s;
+                            }
+                        }
+                        if (pkg != null && !pkg.isEmpty()) {
+                            foundAnyPackage = true;
+                            if (isSystemAppPackage(pmInternal, pkg, userId, getAppInfoLongMethod, getAppInfoIntMethod)) {
+                                isSystem = true;
+                                break;
+                            }
                         }
                     }
                 }
