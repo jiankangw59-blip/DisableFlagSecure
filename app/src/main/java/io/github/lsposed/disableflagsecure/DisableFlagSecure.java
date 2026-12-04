@@ -281,6 +281,7 @@ public class DisableFlagSecure extends XposedModule {
 
     @Override
     public void onHotReloaded(@NonNull HotReloadedParam param) {
+        module = this;
         var isSystemServer = param.isSystemServer();
         if (param.getSavedInstanceState() instanceof Pair<?, ?> pair
                 && pair.first instanceof String packageName
@@ -550,7 +551,7 @@ public class DisableFlagSecure extends XposedModule {
                         finalGetAppInfoInt,
                         finalGetPackagesForAppId,
                         finalGetNameForUid)) {
-                    module.log(Log.INFO, TAG, "Blocked screenshot MediaStore notify for uid=" + observerUid + " uri=" + chain.getArg(3));
+                    log(Log.INFO, TAG, "Blocked screenshot MediaStore notify for uid=" + observerUid + " uri=" + chain.getArg(3));
                     return null;
                 }
                 var args = chain.getArgs().toArray();
@@ -626,7 +627,7 @@ public class DisableFlagSecure extends XposedModule {
             allowedObserverAppIdCache.put(appId, isSystem);
             return isSystem;
         } catch (Throwable t) {
-            module.log(Log.WARN, TAG, "Check observer uid failed for uid=" + uid, t);
+            log(Log.WARN, TAG, "Check observer uid failed for uid=" + uid, t);
             return true;
         }
     }
