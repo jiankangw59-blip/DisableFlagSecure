@@ -4,7 +4,9 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.hardware.display.DisplayManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Process;
 import android.util.Log;
 import android.util.Pair;
 import android.view.SurfaceControl;
@@ -13,9 +15,14 @@ import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
 
 import java.lang.reflect.Executable;
+import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
 
@@ -25,15 +32,32 @@ import io.github.libxposed.api.XposedModule;
 public class DisableFlagSecure extends XposedModule {
     private static final String TAG = "DisableFlagSecure";
     private static final String SYSTEMUI = "com.android.systemui";
+    private static final String MEDIA_PROVIDER_MODULE = "com.android.providers.media.module";
+    private static final String MEDIA_PROVIDER = "com.android.providers.media";
     private static final String OPLUS_APPPLATFORM = "com.oplus.appplatform";
     private static final String OPLUS_SCREENSHOT = "com.oplus.screenshot";
     private static final String FLYME_SYSTEMUIEX = "com.flyme.systemuiex";
     private static final String MIUI_SCREENSHOT = "com.miui.screenshot";
     private static final String OPLUS_SCREENRECORDER = "com.oplus.screenrecorder";
+    private static final int PER_USER_RANGE = 100000;
+    private static final int FLAG_SCREENSHOT_SILENT = 1 << 29;
+    private static final Set<String> SCREENSHOT_OWNER_PACKAGES = Set.of(
+            OPLUS_SCREENSHOT,
+            MIUI_SCREENSHOT,
+            SYSTEMUI,
+            "com.coloros.screenshot",
+            "com.samsung.android.app.smartcapture",
+            "com.huawei.screenrecorder",
+            "com.hihonor.screenrecorder"
+    );
+
+    private static final ThreadLocal<Boolean> IS_SCREENSHOT_MEDIA_NOTIFY = new ThreadLocal<>();
 
     private static XposedModule module;
     private Pair<String, ClassLoader> param;
     private final Set<String> hookedIds = new HashSet<>();
+    private final ConcurrentHashMap<Integer, Boolean> allowedObserverAppIdCache = new ConcurrentHashMap<>();
+    private final Set<Class<?>> hookedFilesChangeListeners = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     @Override
     public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
@@ -71,6 +95,12 @@ public class DisableFlagSecure extends XposedModule {
                 log(Log.ERROR, TAG, "hook ActivityTaskManagerService failed", t);
             }
 
+            try {
+                hookNotifyScreenshotListeners(classLoader);
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "hook notifyScreenshotListeners failed", t);
+            }
+
             // Xiaomi HyperOS (U~Baklava)
             // OS2.0.300.1.WOCCNXM
             try {
@@ -79,6 +109,13 @@ public class DisableFlagSecure extends XposedModule {
             } catch (Throwable t) {
                 log(Log.ERROR, TAG, "hook HyperOS failed", t);
             }
+        }
+
+        // Suppress MediaStore screenshot ContentObserver notifications for third-party apps
+        try {
+            hookContentService(classLoader);
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hook ContentService failed", t);
         }
 
         // ScreenCapture in WindowManagerService (S~Baklava)
@@ -214,6 +251,16 @@ public class DisableFlagSecure extends XposedModule {
                 } catch (Throwable t) {
                     if (!(t instanceof ClassNotFoundException)) {
                         log(Log.ERROR, TAG, "hook OplusInfoMonitor failed", t);
+                    }
+                }
+                break;
+            case MEDIA_PROVIDER_MODULE:
+            case MEDIA_PROVIDER:
+                try {
+                    hookMediaProvider(classLoader);
+                } catch (Throwable t) {
+                    if (!(t instanceof ClassNotFoundException)) {
+                        log(Log.ERROR, TAG, "hook MediaProvider failed", t);
                     }
                 }
                 break;
@@ -412,6 +459,270 @@ public class DisableFlagSecure extends XposedModule {
         var iScreenCaptureObserverClazz = classLoader.loadClass("android.app.IScreenCaptureObserver");
         var method = activityTaskManagerServiceClazz.getDeclaredMethod("registerScreenCaptureObserver", iBinderClazz, iScreenCaptureObserverClazz);
         hookE(method).intercept(chain -> null);
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private void hookNotifyScreenshotListeners(ClassLoader classLoader) throws ClassNotFoundException, NoSuchMethodException {
+        var windowManagerServiceClazz = classLoader.loadClass("com.android.server.wm.WindowManagerService");
+        var method = windowManagerServiceClazz.getDeclaredMethod("notifyScreenshotListeners", int.class);
+        hookE(method).intercept(chain -> Collections.emptyList());
+    }
+
+    private void hookContentService(ClassLoader classLoader) throws ClassNotFoundException, NoSuchMethodException {
+        try {
+            var observerNodeClazz = classLoader.loadClass("com.android.server.content.ContentService$ObserverNode");
+            deoptimizeMethods(observerNodeClazz, "collectMyObserversLocked");
+        } catch (Throwable ignored) {
+        }
+
+        var collectorClazz = classLoader.loadClass("com.android.server.content.ContentService$ObserverCollector");
+        var iContentObserverClazz = classLoader.loadClass("android.database.IContentObserver");
+        var collectMethod = collectorClazz.getDeclaredMethod(
+                "collect",
+                iContentObserverClazz,
+                int.class,
+                boolean.class,
+                Uri.class,
+                int.class,
+                int.class);
+
+        var localServicesClazz = classLoader.loadClass("com.android.server.LocalServices");
+        var getServiceMethod = localServicesClazz.getDeclaredMethod("getService", Class.class);
+        var pmInternalClazz = classLoader.loadClass("android.content.pm.PackageManagerInternal");
+        var isSystemPackageMethod = pmInternalClazz.getMethod("isSystemPackage", String.class);
+        Method getPackagesForAppIdMethod = null;
+        try {
+            getPackagesForAppIdMethod = pmInternalClazz.getMethod("getPackagesForAppId", int.class);
+        } catch (NoSuchMethodException ignored) {
+        }
+        Method getNameForUidMethod = null;
+        try {
+            getNameForUidMethod = pmInternalClazz.getMethod("getNameForUid", int.class);
+        } catch (NoSuchMethodException ignored) {
+        }
+        final var finalGetPackagesForAppId = getPackagesForAppIdMethod;
+        final var finalGetNameForUid = getNameForUidMethod;
+
+        hookE(collectMethod).intercept(chain -> {
+            var flags = (int) chain.getArg(4);
+            if ((flags & FLAG_SCREENSHOT_SILENT) != 0) {
+                var observerUid = (int) chain.getArg(1);
+                if (!isAllowedScreenshotMediaObserverUid(
+                        observerUid,
+                        getServiceMethod,
+                        pmInternalClazz,
+                        isSystemPackageMethod,
+                        finalGetPackagesForAppId,
+                        finalGetNameForUid)) {
+                    module.log(Log.INFO, TAG, "Blocked screenshot MediaStore notify for uid=" + observerUid + " uri=" + chain.getArg(3));
+                    return null;
+                }
+                var args = chain.getArgs().toArray();
+                args[4] = flags & ~FLAG_SCREENSHOT_SILENT;
+                return chain.proceed(args);
+            }
+            return chain.proceed();
+        });
+        log(Log.INFO, TAG, "Hooked ContentService$ObserverCollector.collect");
+    }
+
+    private boolean isAllowedScreenshotMediaObserverUid(
+            int uid,
+            Method getServiceMethod,
+            Class<?> pmInternalClazz,
+            Method isSystemPackageMethod,
+            Method getPackagesForAppIdMethod,
+            Method getNameForUidMethod) {
+        if (uid < 0) return true;
+        int appId = uid % PER_USER_RANGE;
+        if (appId < Process.FIRST_APPLICATION_UID) return true;
+
+        var cached = allowedObserverAppIdCache.get(appId);
+        if (cached != null) return cached;
+
+        try {
+            var pmInternal = getServiceMethod.invoke(null, pmInternalClazz);
+            if (pmInternal == null) return true;
+
+            boolean foundAnyPackage = false;
+            boolean isSystem = false;
+
+            if (getPackagesForAppIdMethod != null) {
+                var pkgsObj = getPackagesForAppIdMethod.invoke(pmInternal, appId);
+                if (pkgsObj instanceof List<?> pkgs && !pkgs.isEmpty()) {
+                    foundAnyPackage = true;
+                    for (var pkgObj : pkgs) {
+                        if (pkgObj instanceof String pkg && Boolean.TRUE.equals(isSystemPackageMethod.invoke(pmInternal, pkg))) {
+                            isSystem = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!foundAnyPackage && getNameForUidMethod != null) {
+                var nameObj = getNameForUidMethod.invoke(pmInternal, uid);
+                if (nameObj instanceof String name && !name.isEmpty()) {
+                    foundAnyPackage = true;
+                    int colon = name.indexOf(':');
+                    var pkg = colon > 0 ? name.substring(0, colon) : name;
+                    isSystem = Boolean.TRUE.equals(isSystemPackageMethod.invoke(pmInternal, pkg));
+                }
+            }
+
+            if (!foundAnyPackage) return true;
+
+            if (allowedObserverAppIdCache.size() > 512) {
+                allowedObserverAppIdCache.clear();
+            }
+            allowedObserverAppIdCache.put(appId, isSystem);
+            return isSystem;
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "Check observer uid failed for uid=" + uid, t);
+            return true;
+        }
+    }
+
+    private void hookMediaProvider(ClassLoader classLoader) throws ClassNotFoundException, NoSuchMethodException {
+        var databaseHelperClazz = classLoader.loadClass("com.android.providers.media.DatabaseHelper");
+        var onFilesChangeListenerClazz = classLoader.loadClass("com.android.providers.media.DatabaseHelper$OnFilesChangeListener");
+        var fileRowClazz = classLoader.loadClass("com.android.providers.media.dao.FileRow");
+
+        var getPathMethod = fileRowClazz.getDeclaredMethod("getPath");
+        getPathMethod.setAccessible(true);
+        var getOwnerPackageNameMethod = fileRowClazz.getDeclaredMethod("getOwnerPackageName");
+        getOwnerPackageNameMethod.setAccessible(true);
+
+        deoptimizeMethods(databaseHelperClazz, "notifyInsert", "notifyUpdate");
+
+        var notifyChangeMethod = databaseHelperClazz.getDeclaredMethod("notifyChange", Uri.class, int.class);
+        hookE(notifyChangeMethod).intercept(chain -> {
+            if (Boolean.TRUE.equals(IS_SCREENSHOT_MEDIA_NOTIFY.get())) {
+                var args = chain.getArgs().toArray();
+                args[1] = ((int) args[1]) | FLAG_SCREENSHOT_SILENT;
+                return chain.proceed(args);
+            }
+            return chain.proceed();
+        });
+
+        int hookedCount = 0;
+        for (int i = 1; i <= 30; i++) {
+            try {
+                var candidate = classLoader.loadClass("com.android.providers.media.MediaProvider$" + i);
+                if (onFilesChangeListenerClazz.isAssignableFrom(candidate)) {
+                    if (hookFilesChangeListenerClass(candidate, getPathMethod, getOwnerPackageNameMethod)) {
+                        hookedCount++;
+                    }
+                }
+            } catch (ClassNotFoundException ignored) {
+            }
+        }
+
+        for (var ctor : databaseHelperClazz.getDeclaredConstructors()) {
+            var paramTypes = ctor.getParameterTypes();
+            int listenerIdx = -1;
+            for (int i = 0; i < paramTypes.length; i++) {
+                if (onFilesChangeListenerClazz.isAssignableFrom(paramTypes[i])) {
+                    listenerIdx = i;
+                    break;
+                }
+            }
+            if (listenerIdx >= 0) {
+                final int idx = listenerIdx;
+                hookE(ctor).intercept(chain -> {
+                    var listener = chain.getArg(idx);
+                    if (listener != null) {
+                        hookFilesChangeListenerClass(listener.getClass(), getPathMethod, getOwnerPackageNameMethod);
+                    }
+                    return chain.proceed();
+                });
+            }
+        }
+
+        log(Log.INFO, TAG, "Hooked MediaProvider DatabaseHelper.notifyChange, listeners=" + hookedCount);
+    }
+
+    private boolean hookFilesChangeListenerClass(
+            Class<?> listenerClazz,
+            Method getPathMethod,
+            Method getOwnerPackageNameMethod) {
+        if (!hookedFilesChangeListeners.add(listenerClazz)) {
+            return false;
+        }
+        boolean hookedAny = false;
+        for (var method : listenerClazz.getDeclaredMethods()) {
+            var name = method.getName();
+            int paramCount = method.getParameterCount();
+            if ("onInsert".equals(name) && paramCount == 2) {
+                hookE(method).intercept(chain -> {
+                    if (!isScreenshotFileRow(chain.getArg(1), getPathMethod, getOwnerPackageNameMethod)) {
+                        return chain.proceed();
+                    }
+                    var prev = IS_SCREENSHOT_MEDIA_NOTIFY.get();
+                    IS_SCREENSHOT_MEDIA_NOTIFY.set(Boolean.TRUE);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        if (prev == null) {
+                            IS_SCREENSHOT_MEDIA_NOTIFY.remove();
+                        } else {
+                            IS_SCREENSHOT_MEDIA_NOTIFY.set(prev);
+                        }
+                    }
+                });
+                hookedAny = true;
+            } else if ("onUpdate".equals(name) && paramCount == 3) {
+                hookE(method).intercept(chain -> {
+                    if (!isScreenshotFileRow(chain.getArg(2), getPathMethod, getOwnerPackageNameMethod)
+                            && !isScreenshotFileRow(chain.getArg(1), getPathMethod, getOwnerPackageNameMethod)) {
+                        return chain.proceed();
+                    }
+                    var prev = IS_SCREENSHOT_MEDIA_NOTIFY.get();
+                    IS_SCREENSHOT_MEDIA_NOTIFY.set(Boolean.TRUE);
+                    try {
+                        return chain.proceed();
+                    } finally {
+                        if (prev == null) {
+                            IS_SCREENSHOT_MEDIA_NOTIFY.remove();
+                        } else {
+                            IS_SCREENSHOT_MEDIA_NOTIFY.set(prev);
+                        }
+                    }
+                });
+                hookedAny = true;
+            }
+        }
+        return hookedAny;
+    }
+
+    private static boolean isScreenshotFileRow(
+            Object fileRow,
+            Method getPathMethod,
+            Method getOwnerPackageNameMethod) {
+        if (fileRow == null) return false;
+        try {
+            var owner = (String) getOwnerPackageNameMethod.invoke(fileRow);
+            if (owner != null && SCREENSHOT_OWNER_PACKAGES.contains(owner)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            var path = (String) getPathMethod.invoke(fileRow);
+            if (path != null) {
+                var lower = path.toLowerCase(Locale.ROOT);
+                if (lower.contains("/screenshots/") || lower.contains("/screenshot/")) {
+                    return true;
+                }
+                int slash = lower.lastIndexOf('/');
+                var fileName = slash >= 0 ? lower.substring(slash + 1) : lower;
+                if (fileName.startsWith("screenshot") || fileName.contains("-screenshot")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)

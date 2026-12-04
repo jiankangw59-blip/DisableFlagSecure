@@ -1,5 +1,7 @@
 system
 com.android.systemui
+com.android.providers.media.module
+com.android.providers.media
 com.flyme.systemuiex
 com.miui.screenshot
 com.oplus.appplatform
