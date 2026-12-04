@@ -3,6 +3,7 @@ package io.github.lsposed.disableflagsecure;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.pm.ApplicationInfo;
 import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.Build;
@@ -475,6 +476,29 @@ public class DisableFlagSecure extends XposedModule {
         } catch (Throwable ignored) {
         }
 
+        var contentServiceClazz = classLoader.loadClass("com.android.server.content.ContentService");
+        for (var method : contentServiceClazz.getDeclaredMethods()) {
+            if (!"notifyChange".equals(method.getName())) continue;
+            var paramTypes = method.getParameterTypes();
+            if (paramTypes.length >= 7
+                    && paramTypes[0] == Uri[].class
+                    && paramTypes[3] == int.class
+                    && paramTypes[6] == String.class) {
+                hookE(method).intercept(chain -> {
+                    var callingPackage = (String) chain.getArg(6);
+                    if (callingPackage != null && SCREENSHOT_OWNER_PACKAGES.contains(callingPackage)) {
+                        var uris = (Uri[]) chain.getArg(0);
+                        if (hasMediaUri(uris)) {
+                            var args = chain.getArgs().toArray();
+                            args[3] = ((int) args[3]) | FLAG_SCREENSHOT_SILENT;
+                            return chain.proceed(args);
+                        }
+                    }
+                    return chain.proceed();
+                });
+            }
+        }
+
         var collectorClazz = classLoader.loadClass("com.android.server.content.ContentService$ObserverCollector");
         var iContentObserverClazz = classLoader.loadClass("android.database.IContentObserver");
         var collectMethod = collectorClazz.getDeclaredMethod(
@@ -489,7 +513,16 @@ public class DisableFlagSecure extends XposedModule {
         var localServicesClazz = classLoader.loadClass("com.android.server.LocalServices");
         var getServiceMethod = localServicesClazz.getDeclaredMethod("getService", Class.class);
         var pmInternalClazz = classLoader.loadClass("android.content.pm.PackageManagerInternal");
-        var isSystemPackageMethod = pmInternalClazz.getMethod("isSystemPackage", String.class);
+        Method getApplicationInfoLongMethod = null;
+        Method getApplicationInfoIntMethod = null;
+        try {
+            getApplicationInfoLongMethod = pmInternalClazz.getMethod("getApplicationInfo", String.class, long.class, int.class, int.class);
+        } catch (NoSuchMethodException ignored) {
+            try {
+                getApplicationInfoIntMethod = pmInternalClazz.getMethod("getApplicationInfo", String.class, int.class, int.class, int.class);
+            } catch (NoSuchMethodException ignored2) {
+            }
+        }
         Method getPackagesForAppIdMethod = null;
         try {
             getPackagesForAppIdMethod = pmInternalClazz.getMethod("getPackagesForAppId", int.class);
@@ -500,6 +533,8 @@ public class DisableFlagSecure extends XposedModule {
             getNameForUidMethod = pmInternalClazz.getMethod("getNameForUid", int.class);
         } catch (NoSuchMethodException ignored) {
         }
+        final var finalGetAppInfoLong = getApplicationInfoLongMethod;
+        final var finalGetAppInfoInt = getApplicationInfoIntMethod;
         final var finalGetPackagesForAppId = getPackagesForAppIdMethod;
         final var finalGetNameForUid = getNameForUidMethod;
 
@@ -511,7 +546,8 @@ public class DisableFlagSecure extends XposedModule {
                         observerUid,
                         getServiceMethod,
                         pmInternalClazz,
-                        isSystemPackageMethod,
+                        finalGetAppInfoLong,
+                        finalGetAppInfoInt,
                         finalGetPackagesForAppId,
                         finalGetNameForUid)) {
                     module.log(Log.INFO, TAG, "Blocked screenshot MediaStore notify for uid=" + observerUid + " uri=" + chain.getArg(3));
@@ -523,17 +559,29 @@ public class DisableFlagSecure extends XposedModule {
             }
             return chain.proceed();
         });
-        log(Log.INFO, TAG, "Hooked ContentService$ObserverCollector.collect");
+        log(Log.INFO, TAG, "Hooked ContentService.notifyChange & ObserverCollector.collect");
+    }
+
+    private static boolean hasMediaUri(Uri[] uris) {
+        if (uris == null) return false;
+        for (var uri : uris) {
+            if (uri != null && "media".equals(uri.getAuthority())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean isAllowedScreenshotMediaObserverUid(
             int uid,
             Method getServiceMethod,
             Class<?> pmInternalClazz,
-            Method isSystemPackageMethod,
+            Method getAppInfoLongMethod,
+            Method getAppInfoIntMethod,
             Method getPackagesForAppIdMethod,
             Method getNameForUidMethod) {
         if (uid < 0) return true;
+        int userId = uid / PER_USER_RANGE;
         int appId = uid % PER_USER_RANGE;
         if (appId < Process.FIRST_APPLICATION_UID) return true;
 
@@ -552,7 +600,7 @@ public class DisableFlagSecure extends XposedModule {
                 if (pkgsObj instanceof List<?> pkgs && !pkgs.isEmpty()) {
                     foundAnyPackage = true;
                     for (var pkgObj : pkgs) {
-                        if (pkgObj instanceof String pkg && Boolean.TRUE.equals(isSystemPackageMethod.invoke(pmInternal, pkg))) {
+                        if (pkgObj instanceof String pkg && isSystemAppPackage(pmInternal, pkg, userId, getAppInfoLongMethod, getAppInfoIntMethod)) {
                             isSystem = true;
                             break;
                         }
@@ -566,7 +614,7 @@ public class DisableFlagSecure extends XposedModule {
                     foundAnyPackage = true;
                     int colon = name.indexOf(':');
                     var pkg = colon > 0 ? name.substring(0, colon) : name;
-                    isSystem = Boolean.TRUE.equals(isSystemPackageMethod.invoke(pmInternal, pkg));
+                    isSystem = isSystemAppPackage(pmInternal, pkg, userId, getAppInfoLongMethod, getAppInfoIntMethod);
                 }
             }
 
@@ -581,6 +629,24 @@ public class DisableFlagSecure extends XposedModule {
             module.log(Log.WARN, TAG, "Check observer uid failed for uid=" + uid, t);
             return true;
         }
+    }
+
+    private static boolean isSystemAppPackage(
+            Object pmInternal,
+            String pkg,
+            int userId,
+            Method getAppInfoLongMethod,
+            Method getAppInfoIntMethod) throws Throwable {
+        Object appInfoObj = null;
+        if (getAppInfoLongMethod != null) {
+            appInfoObj = getAppInfoLongMethod.invoke(pmInternal, pkg, 0L, Process.SYSTEM_UID, userId);
+        } else if (getAppInfoIntMethod != null) {
+            appInfoObj = getAppInfoIntMethod.invoke(pmInternal, pkg, 0, Process.SYSTEM_UID, userId);
+        }
+        if (appInfoObj instanceof ApplicationInfo appInfo) {
+            return (appInfo.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+        }
+        return false;
     }
 
     private void hookMediaProvider(ClassLoader classLoader) throws ClassNotFoundException, NoSuchMethodException {
